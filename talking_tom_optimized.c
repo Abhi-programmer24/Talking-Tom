@@ -1,50 +1,3 @@
-// ============================================================
-//  TALKING TOM — OPTIMIZED BARE-METAL FIRMWARE
-//  Target   : Arduino Nano (ATmega328P @ 16 MHz)
-//  Schematic: edw_v2_schematic (Talking_Tom_final.kicad_sch, rev_1)
-//
-//  Hardware cross-reference (schematic-verified):
-//   • AREF  : R5(1M) / R6(2M) divider → 3.33 V on AREF pin       [AREF BLOCK]
-//   • Mic   : MCP6022 U2A, Vbias=1.67 V, output → A0             [MIC CIRCUIT]
-//   • PWM   : OC1A (D9) → gain_control_Pot2 (10k) → C13 (100nF)
-//             → LM386 U3 pin 3, R8=1.2k (pins 1–8) → LS1 Speaker [OUTPUT BLOCK]
-//   • SD    : MOSI=D11, MISO=D12, SCK=D13, CS=D10 (labelled CD)  [SD CARD BLOCK]
-//   • Buttons: SW1(REC)=D2, SW2(PLAY)=D3, SPDT pulled HIGH       [uC BLOCK]
-//   • Playback pitch shift: Rec@16kHz → Play@29.4kHz → ×1.84 chipmunk effect (INTENTIONAL)
-//
-//  Bug fixes applied vs. Production V3:
-//   [FIX-1] ADTS bits were 0b011 (Timer0 CMP-A). ATmega328P has NO Timer1 CMP-A
-//            trigger option (datasheet Table 23-6). Timer1 is now Mode 12 (CTC via
-//            ICR1, WGM13:10=1100) so its TOV1 overflow fires at 16 kHz exactly.
-//            ADTS=0b110 (Timer1 overflow) is the correct trigger source.
-//            ICR1 = 999  →  16,000,000 / (1 × (999+1)) = 16,000 Hz, no prescaler.
-//   [FIX-2] bufIdx declared volatile — written inside two ISRs, read in main loop.
-//   [FIX-3] stopRecording flushed wrong buffer when bufIdx==0 and the swap had
-//            already occurred. Guard added.
-//   [FIX-4] sd_send_command left CS LOW on return; callers inconsistently released
-//            it. CS is now always released inside the function for clean SPI idle state.
-//   [FIX-5] ADMUX never selected ADC channel. MUX[3:0]=0000 happens to default to
-//            ADC0 (A0) after reset, but is now set explicitly for clarity & safety
-//            after a warm restart.
-//   [FIX-6] ADC auto-trigger left running after stopRecording (ADATE still set while
-//            ADEN briefly re-enables during SD flush). ADCSRB now cleared first.
-//   [FIX-7] Silence-padding value corrected to 128 (true 8-bit mid-code for unsigned
-//            ADC output). Previous value of 127 was one LSB off mid-rail.
-//
-//  Performance optimisations applied:
-//   [OPT-1] SD write/read block count tracked with a 16-bit counter instead of
-//            comparing 32-bit sector addresses in the hot playback path.
-//   [OPT-2] Inline __attribute__((always_inline)) on spi_transfer — saves 3–4 cycles
-//            per byte = ~400 µs per 512-byte sector at 8 MHz.
-//   [OPT-3] Button polling moved behind a 1 ms Timer0 tick flag to eliminate the
-//            blocking _delay_ms(20) debounce stall from the main loop.
-//   [OPT-4] Playback pre-fill kept synchronous (correct); readFlag handling now
-//            re-enables Timer2 immediately after DMA copy, minimising audio gap.
-//   [OPT-5] ADLAR kept set (8-bit read from ADCH only) — avoids 16-bit read,
-//            saves one cycle per ISR.
-//   [OPT-6] SD command CRC bytes are 0xFF (ignored for data commands after init);
-//            a single helper constant replaces the scattered magic literals.
-// ============================================================
 
 #define F_CPU 16000000UL
 
@@ -54,9 +7,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-// ============================================================
 // SD CARD COMMANDS
-// ============================================================
+
 #define CMD0    0
 #define CMD8    8
 #define CMD17   17
@@ -66,9 +18,8 @@
 
 #define SD_DUMMY_CRC  0xFF   // CRC ignored after CMD0 init; use 0xFF for all data cmds
 
-// ============================================================
 // BUFFER CONFIGURATION
-// ============================================================
+
 #define BUFFER_SIZE   512
 #define START_BLOCK   100000UL  // Sector address safely past FAT structures
 
@@ -76,33 +27,31 @@
 volatile uint8_t buffer0[BUFFER_SIZE];
 volatile uint8_t buffer1[BUFFER_SIZE];
 
-// [FIX-2] bufIdx must be volatile — written inside ADC ISR and Timer2 ISR
+// [ bufIdx written inside ADC ISR and Timer2 ISR
 volatile uint16_t bufIdx       = 0;
 volatile bool     usingBuffer0 = true;
 volatile bool     writeFlag    = false;
 volatile bool     readFlag     = false;
 
-// ============================================================
 // SYSTEM STATE
-// ============================================================
+
 typedef enum { IDLE, RECORDING, PLAYING } SystemState;
 volatile SystemState currentState = IDLE;
 
-// ============================================================
+
 // SD CARD SECTOR TRACKING
-// ============================================================
+
 uint32_t current_sd_block = START_BLOCK;
 uint32_t max_sd_block     = START_BLOCK;
 volatile bool isSDHC      = true;   // Forced true for modern SDHC (block-addressed)
 
-// ============================================================
 // DEBOUNCE TIMER (Timer0, 1 ms tick)
-// ============================================================
+
 volatile uint16_t ms_tick = 0;  // Wraps every ~65 s — sufficient for debounce
 
-// ============================================================
+
 // FUNCTION DECLARATIONS
-// ============================================================
+
 static inline void    spi_slow(void);
 static inline void    spi_fast(void);
 static inline uint8_t spi_transfer(uint8_t data) __attribute__((always_inline)); // [OPT-2]
@@ -117,9 +66,7 @@ static void stopRecording(void);
 static void startPlayback(void);
 static void stopPlayback(void);
 
-// ============================================================
 // MAIN EXECUTION LOOP
-// ============================================================
 int main(void)
 {
     // --- Button inputs with internal pull-ups (PD2=REC, PD3=PLAY) ---
@@ -127,7 +74,7 @@ int main(void)
     PORTD |=  (1 << PD2)  | (1 << PD3);
 
     // --- SPI: PB2=CS, PB3=MOSI, PB5=SCK outputs; PB4=MISO input ---
-    // Note: schematic labels CD=D10=PB2, MOSI=D11=PB3, MISO=D12=PB4, SCK=D13=PB5
+    
     DDRB |=  (1 << PB2) | (1 << PB3) | (1 << PB5);
     DDRB &= ~(1 << PB4);
     PORTB |= (1 << PB2);  // CS idle HIGH
@@ -135,7 +82,7 @@ int main(void)
     // --- PWM output OC1A = PB1 (D9) → gain pot → C13 → LM386 ---
     DDRB |= (1 << PB1);
 
-    // --- [OPT-3] Timer0: CTC, 1 ms tick for non-blocking debounce ---
+    
     TCCR0A = (1 << WGM01);              // CTC mode
     TCCR0B = (1 << CS01) | (1 << CS00); // Prescaler /64
     OCR0A  = 249;                        // 16,000,000 / (64 × 250) - 1 = 999 µs ≈ 1 ms
@@ -148,7 +95,7 @@ int main(void)
     uint16_t playPressTime = 0;
 
     spi_slow();
-    sei();  // Enable Timer0 tick before SD init (just for timing; SD comms use polling)
+    sei();  
 
     if (!sd_init())
     {
@@ -165,9 +112,7 @@ int main(void)
 
     while (1)
     {
-        // --------------------------------------------------------
-        // [OPT-3] NON-BLOCKING DEBOUNCED BUTTON POLLING (1 ms resolution)
-        // --------------------------------------------------------
+       
         uint8_t curRec  = (PIND & (1 << PD2)) ? 1 : 0;
         uint8_t curPlay = (PIND & (1 << PD3)) ? 1 : 0;
 
@@ -199,9 +144,7 @@ int main(void)
         }
         lastPlayState = curPlay;
 
-        // --------------------------------------------------------
         // BACKGROUND SD STREAMING
-        // --------------------------------------------------------
         if (currentState == RECORDING && writeFlag)
         {
             // Disable ADC interrupt while we do the heavy SPI transfer
@@ -225,7 +168,7 @@ int main(void)
             }
             else
             {
-                // [OPT-4] Mask Timer2 only during the SPI read, re-enable immediately
+             
                 TIMSK2 &= ~(1 << OCIE2A);
 
                 volatile uint8_t *buf = usingBuffer0 ? buffer1 : buffer0;
@@ -240,17 +183,17 @@ int main(void)
     }
 }
 
-// ============================================================
+
 // TIMER0 ISR — 1 ms tick for debounce
-// ============================================================
+
 ISR(TIMER0_COMPA_vect)
 {
     ms_tick++;
 }
 
-// ============================================================
+
 // SPI HELPERS
-// ============================================================
+
 static inline void spi_slow(void)
 {
     // fosc/128 = 125 kHz — required during SD card identification phase
@@ -265,8 +208,7 @@ static inline void spi_fast(void)
     SPSR =  (1 << SPI2X);
 }
 
-// [OPT-2] always_inline saves the CALL/RET overhead (~4 cycles) per byte.
-// At 512 bytes/block × 2 blocks × ~4 cycles = ~4096 cycles = ~256 µs saved per round trip.
+
 static inline uint8_t spi_transfer(uint8_t data)
 {
     SPDR = data;
@@ -274,11 +216,8 @@ static inline uint8_t spi_transfer(uint8_t data)
     return SPDR;
 }
 
-// ============================================================
 // SD CARD COMMAND
-// [FIX-4] CS is now released inside this function so callers don't need to.
-//         Callers that need CS held (e.g. during data phase) pass release=false.
-// ============================================================
+
 static uint8_t sd_send_command(uint8_t cmd, uint32_t arg, uint8_t crc)
 {
     uint8_t response;
@@ -299,14 +238,13 @@ static uint8_t sd_send_command(uint8_t cmd, uint32_t arg, uint8_t crc)
         if (response != 0xFF) break;
     }
 
-    // Note: CS is left LOW here so callers can continue reading data tokens.
-    // Callers are responsible for raising CS after they finish with the response.
+    
     return response;
 }
 
-// ============================================================
+
 // SD INIT
-// ============================================================
+
 static bool sd_init(void)
 {
     uint16_t timeout = 0;
@@ -348,9 +286,8 @@ static bool sd_init(void)
     return true;
 }
 
-// ============================================================
 // RECORDING — START / STOP
-// ============================================================
+
 static void startRecording(void)
 {
     current_sd_block = START_BLOCK;
@@ -360,25 +297,19 @@ static void startRecording(void)
 
     cli();
 
-    // --- Timer1: Mode 12 (CTC via ICR1), no prescaler → TOV1 fires at 16 kHz ---
-    // WGM13:10 = 1100 → counter counts 0..ICR1 then overflows, setting TOV1 flag.
-    // ICR1 = 999 → 16,000,000 / (1 × (999+1)) = 16,000 Hz exactly.
-    // OCR1A is not used here, leaving it free; Timer1 is fully reconfigured on playback.
+    
     TCCR1A = 0x00;                              // WGM11:10 = 00
     TCCR1B = (1 << WGM13) | (1 << WGM12)       // WGM13:12 = 11 → Mode 12
            | (1 << CS10);                       // Prescaler /1
     ICR1   = 999;                               // TOP: 16 MHz / 16 kHz - 1
 
     // --- ADC configuration ---
-    // [FIX-5] Explicitly select ADC0 (MUX=0000) and external AREF (REFS=00)
-    // [OPT-5] ADLAR=1 for left-adjusted 8-bit result read from ADCH only
+
     ADMUX  = (1 << ADLAR) | 0x00;  // External AREF, ADC0 (A0 = Analog_IN on schematic)
     DIDR0 |= (1 << ADC0D);         // Disable digital input buffer on A0
 
-    // [FIX-6] Clear ADCSRB before writing — prevents stale trigger source
     ADCSRB = 0x00;
-    // [FIX-1] ADTS[2:0] = 0b110 → Timer/Counter1 Overflow (datasheet Table 23-6)
-    // Timer1 Mode 12 raises TOV1 at 16 kHz, which triggers each ADC conversion.
+    
     ADCSRB = (1 << ADTS2) | (1 << ADTS1) | (0 << ADTS0);
 
     ADCSRA = (1 << ADEN)  |  // Enable ADC
@@ -392,21 +323,18 @@ static void startRecording(void)
 
 static void stopRecording(void)
 {
-    // [FIX-6] Disable auto-trigger source first to prevent a rogue conversion
-    // being triggered between ADEN clear and ADCSRB clear.
+    
     ADCSRA &= ~((1 << ADEN) | (1 << ADATE) | (1 << ADIE));
     ADCSRB  = 0x00;
     TCCR1B  = 0x00;  // Stop Timer1 (Mode 12 / ICR1 CTC)
     TCCR1A  = 0x00;
     ICR1    = 0;
 
-    // [FIX-3] Only flush if there are actual samples in the current buffer.
-    // The ISR swaps usingBuffer0 when bufIdx hits BUFFER_SIZE, so after the swap
-    // the partially-filled buffer is the one now pointed to by usingBuffer0.
+
     if (bufIdx > 0)
     {
         volatile uint8_t *buf = usingBuffer0 ? buffer0 : buffer1;
-        // [FIX-7] Pad with 128 (true unsigned 8-bit mid-code), not 127
+        
         for (uint16_t i = bufIdx; i < BUFFER_SIZE; i++) buf[i] = 128;
         sd_write_raw_block(current_sd_block, buf);
         current_sd_block++;
@@ -416,9 +344,8 @@ static void stopRecording(void)
     currentState = IDLE;
 }
 
-// ============================================================
 // PLAYBACK — START / STOP
-// ============================================================
+
 static void startPlayback(void)
 {
     current_sd_block = START_BLOCK;
@@ -434,10 +361,10 @@ static void startPlayback(void)
     cli();
 
     // --- Timer1: Fast 8-bit PWM on OC1A (D9), no prescaler → 62.5 kHz carrier ---
-    // PWM feeds gain_control_Pot2 → C13 (100 nF DC-block) → LM386 pin 3 (schematic verified)
+    
     TCCR1A = (1 << COM1A1) | (1 << WGM10);
     TCCR1B = (1 << WGM12)  | (1 << CS10);
-    OCR1A  = 128;  // [FIX-7] Mid-point 50% duty → 0V at AC output when idle
+    OCR1A  = 128;
 
     // --- Timer2: CTC @ 29.41 kHz → intentional ×1.84 pitch-up (chipmunk effect) ---
     // OCR2A = 16,000,000 / (8 × 29,412) - 1 ≈ 67
@@ -462,9 +389,8 @@ static void stopPlayback(void)
     currentState = IDLE;
 }
 
-// ============================================================
 // ADC ISR — Recording sample capture (fires at 16 kHz via Timer1 overflow / TOV1)
-// ============================================================
+
 ISR(ADC_vect)
 {
     // [OPT-5] 8-bit ADLAR read: only ADCH needed (8 MSBs of 10-bit result)
@@ -481,9 +407,8 @@ ISR(ADC_vect)
     }
 }
 
-// ============================================================
 // TIMER2 COMPA ISR — Playback pump (fires at 29.4 kHz for pitch shift)
-// ============================================================
+
 ISR(TIMER2_COMPA_vect)
 {
     OCR1A = usingBuffer0 ? buffer0[bufIdx] : buffer1[bufIdx];
@@ -496,9 +421,9 @@ ISR(TIMER2_COMPA_vect)
     }
 }
 
-// ============================================================
+
 // SD RAW BLOCK WRITE (512 bytes → single sector)
-// ============================================================
+
 static bool sd_write_raw_block(uint32_t block, volatile uint8_t *buf)
 {
     uint32_t addr    = isSDHC ? block : block * 512UL;
@@ -541,9 +466,9 @@ static bool sd_write_raw_block(uint32_t block, volatile uint8_t *buf)
     return true;
 }
 
-// ============================================================
+
 // SD RAW BLOCK READ (single sector → 512 bytes)
-// ============================================================
+
 static bool sd_read_raw_block(uint32_t block, volatile uint8_t *buf)
 {
     uint32_t addr    = isSDHC ? block : block * 512UL;
